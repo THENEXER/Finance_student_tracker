@@ -1,0 +1,1089 @@
+/* Personal Finance Manager - Cozy Edition (raylib 5.x)
+ *
+ * Needs the "assets" folder made by make_assets.py (run in Blender).
+ * If an asset is missing the program still runs with simple fallbacks.
+ *
+ * Keys:  F2 = pet follows cursor on/off     F3 = sound on/off
+ */
+#include "raylib.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <math.h>
+
+#define VW 1280                 /* virtual (design) resolution */
+#define VH 720
+#define MAX_TX 500
+#define NUM_CAT 6
+#define DATA_FILE "finance.dat"
+#define VISIBLE 10
+#define FILE_MAGIC 20261111
+#define NUM_DROPS 150
+#define SHOW_W 345              /* 3D graph panel size */
+#define SHOW_H 220
+#define PET_SIZE 104.0f
+
+typedef struct {
+    char desc[32];
+    float amount;
+    int category;
+    int isIncome;
+    int day, month, year;
+} Transaction;
+
+typedef struct {
+    char text[32];
+    int len;
+    int active;
+} TextBox;
+
+typedef struct {
+    float x, y, len, speed;
+} Drop;
+
+typedef enum { MOOD_NEUTRAL = 0, MOOD_HAPPY, MOOD_SAD, MOOD_ANGRY, MOOD_COUNT } Mood;
+typedef enum { SFX_DEPOSIT = 0, SFX_EXPENSE, SFX_DELETE, SFX_WARNING, SFX_CLICK, SFX_COUNT } Sfx;
+
+static const char *catNames[NUM_CAT] = {
+    "Food", "Transport", "Shopping",
+    "Bills", "Health", "Other"
+};
+
+static Color catColors[NUM_CAT] = {
+    {231,76,60,255},
+    {52,152,219,255},
+    {155,89,182,255},
+    {241,196,15,255},
+    {46,204,113,255},
+    {127,140,141,255}
+};
+
+static const Color PANEL = {255, 249, 240, 215};
+
+static Transaction tx[MAX_TX];
+static int txCount = 0;
+
+static float budget[NUM_CAT] = { 3000,1500,2000,4000,1000,1000 };
+static const float defaultBudget[NUM_CAT] = { 3000,1500,2000,4000,1000,1000 };
+static float minSavings = 20000.0f;
+static const float defaultMinSavings = 20000.0f;
+
+/* ---------- assets / audio / pet state ---------- */
+
+static char assetDir[16] = "assets/";
+
+static Sound sfx[SFX_COUNT];
+static int sfxOk[SFX_COUNT];
+static const char *sfxFiles[SFX_COUNT] = {
+    "deposit.wav", "expense.wav", "delete.wav", "warning.wav", "click.wav"
+};
+
+static int petMood = MOOD_NEUTRAL;
+static double petMoodUntil = 0;
+static char petSay[48] = "";
+static float petHop = 0.0f;
+
+static const char *Asset(const char *file)
+{
+    return TextFormat("%s%s", assetDir, file);
+}
+
+static void FindAssets(void)
+{
+    if (DirectoryExists("assets")) strcpy(assetDir, "assets/");
+    else if (DirectoryExists("../assets")) strcpy(assetDir, "../assets/");
+}
+
+static Texture2D TryTexture(const char *file)
+{
+    Texture2D t = {0};
+    const char *path = Asset(file);
+
+    if (FileExists(path)) {
+        t = LoadTexture(path);
+        if (t.id > 0) {
+            GenTextureMipmaps(&t);
+            SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR);
+        }
+    } else {
+        TraceLog(LOG_WARNING, "ASSET MISSING: %s (run make_assets.py in Blender)", path);
+    }
+    return t;
+}
+
+static void PlaySfx(int id)
+{
+    if (id >= 0 && id < SFX_COUNT && sfxOk[id]) PlaySound(sfx[id]);
+}
+
+static void SetMood(int mood, const char *say, double seconds)
+{
+    petMood = mood;
+    petMoodUntil = GetTime() + seconds;
+    snprintf(petSay, sizeof petSay, "%s", say);
+    petHop = 1.0f;
+}
+
+/* ---------- DATE ---------- */
+
+static void GetToday(int *day, int *month, int *year)
+{
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+
+    if (!t) {
+        *day = 1; *month = 1; *year = 2026;
+        return;
+    }
+
+    *day = t->tm_mday;
+    *month = t->tm_mon + 1;
+    *year = t->tm_year + 1900;
+}
+
+/* ---------- FILE HANDLING ---------- */
+
+static void SaveData(void)
+{
+    FILE *f = fopen(DATA_FILE, "wb");
+
+    if (!f) return;
+
+    int magic = FILE_MAGIC;
+
+    fwrite(&magic, sizeof(int), 1, f);
+    fwrite(&txCount, sizeof(int), 1, f);
+    fwrite(tx, sizeof(Transaction), txCount, f);
+    fwrite(budget, sizeof(float), NUM_CAT, f);
+    fwrite(&minSavings, sizeof(float), 1, f);
+
+    fclose(f);
+}
+
+static void LoadData(void)
+{
+    FILE *f = fopen(DATA_FILE, "rb");
+
+    if (!f) return;
+
+    int magic = 0, count = 0;
+
+    if (fread(&magic, sizeof(int), 1, f) != 1 ||
+        magic != FILE_MAGIC)
+    {
+        fclose(f);
+        txCount = 0;
+        minSavings = defaultMinSavings;
+        return;
+    }
+
+    if (fread(&count, sizeof(int), 1, f) != 1 ||
+        count < 0 || count > MAX_TX)
+    {
+        fclose(f);
+        txCount = 0;
+        minSavings = defaultMinSavings;
+        return;
+    }
+
+    if (fread(tx, sizeof(Transaction), count, f) != (size_t)count ||
+        fread(budget, sizeof(float), NUM_CAT, f) != NUM_CAT)
+    {
+        fclose(f);
+        txCount = 0;
+        memcpy(budget, defaultBudget, sizeof budget);
+        minSavings = defaultMinSavings;
+        return;
+    }
+
+    if (fread(&minSavings, sizeof(float), 1, f) != 1)
+    {
+        minSavings = defaultMinSavings;
+    }
+
+    txCount = count;
+
+    for (int i = 0; i < txCount; i++) {
+        if (tx[i].category < 0 || tx[i].category >= NUM_CAT)
+            tx[i].category = 0;
+    }
+
+    fclose(f);
+}
+
+/* ---------- BUTTON ---------- */
+
+static int Button(Rectangle r, const char *text, Color base)
+{
+    int hover = CheckCollisionPointRec(GetMousePosition(), r);
+
+    DrawRectangleRounded(r, 0.25f, 8, hover ? Fade(base, 0.75f) : base);
+
+    int w = MeasureText(text, 17);
+
+    DrawText(text,
+        (int)(r.x + (r.width - w) / 2),
+        (int)(r.y + (r.height - 17) / 2),
+        17, WHITE);
+
+    return hover && IsMouseButtonReleased(MOUSE_LEFT_BUTTON);
+}
+
+/* ---------- TEXT BOX ---------- */
+
+static void DrawTextBox(TextBox *t, Rectangle r, int numeric, const char *label)
+{
+    if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON))
+    {
+        t->active = CheckCollisionPointRec(GetMousePosition(), r);
+    }
+
+    if (t->active)
+    {
+        int c;
+
+        while ((c = GetCharPressed()) > 0)
+        {
+            int ok = numeric ?
+                ((c >= '0' && c <= '9') ||
+                 (c == '.' && !strchr(t->text, '.')))
+                :
+                (c >= 32 && c <= 125);
+
+            if (ok && t->len < 30)
+            {
+                t->text[t->len++] = (char)c;
+                t->text[t->len] = '\0';
+            }
+        }
+
+        if ((IsKeyPressed(KEY_BACKSPACE) ||
+             IsKeyPressedRepeat(KEY_BACKSPACE)) &&
+             t->len > 0)
+        {
+            t->text[--t->len] = '\0';
+        }
+    }
+
+    DrawText(label, (int)r.x, (int)r.y - 22, 16, DARKGRAY);
+
+    DrawRectangleRec(r, WHITE);
+    DrawRectangleLinesEx(r, 2, t->active ? BLUE : LIGHTGRAY);
+
+    DrawText(t->text, (int)r.x + 8, (int)r.y + 10, 20, BLACK);
+
+    if (t->active && ((int)(GetTime() * 2) % 2 == 0))
+    {
+        DrawText("|",
+            (int)r.x + 10 + MeasureText(t->text, 20),
+            (int)r.y + 10, 20, BLACK);
+    }
+}
+
+/* ---------- SUMMARY CARD ---------- */
+
+static void DrawCard(Rectangle r, const char *title, float value, Color c)
+{
+    DrawRectangleRounded(r, 0.2f, 8, c);
+
+    DrawText(title, (int)r.x + 15, (int)r.y + 10, 17, WHITE);
+
+    DrawText(TextFormat("Rs %.2f", value),
+        (int)r.x + 15, (int)r.y + 36, 23, WHITE);
+}
+
+/* ---------- POPUP NOTIFICATION ---------- */
+
+static void DrawToast(const char *message, double until)
+{
+    if (GetTime() < until && message[0] != '\0')
+    {
+        Rectangle r = {620, 652, 360, 48};
+
+        Color c = strstr(message, "Warning") ? MAROON : DARKGREEN;
+
+        DrawRectangleRounded(r, 0.25f, 8, c);
+
+        DrawText(message, (int)r.x + 12, (int)r.y + 15, 15, WHITE);
+    }
+}
+
+/* ---------- TEXT THAT FITS A COLUMN ---------- */
+
+static void DrawTextFit(const char *text, int x, int y, int size, int maxW, Color c)
+{
+    char buf[40];
+    snprintf(buf, sizeof buf, "%s", text);
+
+    int len = (int)strlen(buf);
+
+    while (len > 3 && MeasureText(buf, size) > maxW) {
+        len--;
+        buf[len] = '\0';
+        buf[len - 1] = '.';
+        buf[len - 2] = '.';
+    }
+
+    DrawText(buf, x, y, size, c);
+}
+
+/* ---------- RAIN ---------- */
+
+static void ResetDrop(Drop *d, int anywhere)
+{
+    d->x = (float)GetRandomValue(-60, VW + 60);
+    d->len = (float)GetRandomValue(14, 34);
+    d->speed = (float)GetRandomValue(520, 900);
+    d->y = anywhere ? (float)GetRandomValue(-50, VH)
+                    : -d->len - (float)GetRandomValue(0, 200);
+}
+
+/* ---------- PET ---------- */
+
+static void DrawPet(Texture2D *tex, Vector2 pos, float tilt, int mood, float lift)
+{
+    float y = pos.y - lift;
+
+    if (tex[mood].id > 0) {
+        Rectangle src = {0, 0, (float)tex[mood].width, (float)tex[mood].height};
+        Rectangle dst = {pos.x, y, PET_SIZE, PET_SIZE};
+        DrawTexturePro(tex[mood], src, dst,
+                       (Vector2){PET_SIZE / 2, PET_SIZE / 2}, tilt, WHITE);
+    } else {
+        const char *faces[MOOD_COUNT] = {":|", ":D", ":(", ">:("};
+        int w = MeasureText(faces[mood], 28);
+
+        DrawCircle((int)pos.x, (int)y, 40, (Color){255, 150, 60, 255});
+        DrawText(faces[mood], (int)pos.x - w / 2, (int)y - 14, 28, BLACK);
+    }
+}
+
+static void DrawSpeech(Vector2 pos, const char *text)
+{
+    int tw = MeasureText(text, 15);
+    float w = (float)tw + 22.0f;
+    float h = 30.0f;
+    float x = pos.x - w / 2;
+    float y = pos.y - PET_SIZE / 2 - h - 12;
+
+    if (x < 6) x = 6;
+    if (x + w > VW - 6) x = VW - 6 - w;
+    if (y < 6) y = 6;
+
+    Rectangle r = {x, y, w, h};
+    float cx = pos.x;
+    if (cx < x + 14) cx = x + 14;
+    if (cx > x + w - 14) cx = x + w - 14;
+
+    /* outline made from two filled shapes (works in every raylib version) */
+    DrawRectangleRounded(r, 0.4f, 8, (Color){60, 60, 80, 255});
+    DrawRectangleRounded((Rectangle){x + 2, y + 2, w - 4, h - 4}, 0.4f, 8, WHITE);
+    DrawTriangle((Vector2){cx - 6, y + h - 1},
+                 (Vector2){cx, y + h + 8},
+                 (Vector2){cx + 6, y + h - 1}, WHITE);
+    DrawText(text, (int)x + 11, (int)y + 7, 15, (Color){40, 40, 60, 255});
+}
+
+/* ---------- 3D LIGHTING SHADER (falls back to default if it fails) ---------- */
+
+static const char *lightVS =
+    "#version 330\n"
+    "in vec3 vertexPosition;\n"
+    "in vec3 vertexNormal;\n"
+    "in vec2 vertexTexCoord;\n"
+    "in vec4 vertexColor;\n"
+    "uniform mat4 mvp;\n"
+    "uniform mat4 matModel;\n"
+    "out vec3 fragNormal;\n"
+    "out vec4 fragColor;\n"
+    "out vec2 fragTexCoord;\n"
+    "void main() {\n"
+    "    fragNormal = normalize(mat3(matModel) * vertexNormal);\n"
+    "    fragColor = vertexColor;\n"
+    "    fragTexCoord = vertexTexCoord;\n"
+    "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
+    "}\n";
+
+static const char *lightFS =
+    "#version 330\n"
+    "in vec3 fragNormal;\n"
+    "in vec4 fragColor;\n"
+    "in vec2 fragTexCoord;\n"
+    "uniform sampler2D texture0;\n"
+    "uniform vec4 colDiffuse;\n"
+    "out vec4 finalColor;\n"
+    "void main() {\n"
+    "    vec4 base = texture(texture0, fragTexCoord) * colDiffuse * fragColor;\n"
+    "    vec3 n = normalize(fragNormal);\n"
+    "    vec3 l1 = normalize(vec3(0.5, 0.8, 1.0));\n"
+    "    vec3 l2 = normalize(vec3(-0.8, 0.2, 0.6));\n"
+    "    float d = max(dot(n, l1), 0.0) * 0.8 + max(dot(n, l2), 0.0) * 0.35;\n"
+    "    vec3 h = normalize(l1 + vec3(0.0, 0.0, 1.0));\n"
+    "    float s = pow(max(dot(n, h), 0.0), 32.0) * 0.6;\n"
+    "    finalColor = vec4(base.rgb * (0.35 + d) + vec3(s), base.a);\n"
+    "}\n";
+
+static void ApplyShader(Model *m, Shader sh)
+{
+    for (int i = 0; i < m->materialCount; i++)
+        m->materials[i].shader = sh;
+}
+
+/* ---------- MAIN PROGRAM ---------- */
+
+int main(void)
+{
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
+    InitWindow(VW, VH, "Personal Finance Manager - Cozy Edition");
+    SetWindowMinSize(640, 360);
+    SetTargetFPS(60);
+
+    /* so the program finds its files even if started by double-click */
+    ChangeDirectory(GetApplicationDirectory());
+
+    /* shrink the window on small screens (e.g. 1366x768 laptops) */
+    {
+        int mon = GetCurrentMonitor();
+        int mw = GetMonitorWidth(mon);
+        int mh = GetMonitorHeight(mon);
+
+        if (mh > 0 && mh < VH + 130) {
+            float s = (float)(mh - 130) / (float)VH;
+            if (s < 0.5f) s = 0.5f;
+            SetWindowSize((int)(VW * s), (int)(VH * s));
+            SetWindowPosition((mw - (int)(VW * s)) / 2, 20);
+        }
+    }
+
+    InitAudioDevice();
+    int audioOk = IsAudioDeviceReady();
+
+    FindAssets();
+    LoadData();
+
+    /* ----- load assets (everything is optional) ----- */
+    Texture2D bgTex    = TryTexture("bg_rain.png");
+    Texture2D coinIcon = TryTexture("coin_icon.png");
+    Texture2D petTex[MOOD_COUNT];
+    petTex[MOOD_NEUTRAL] = TryTexture("pet_neutral.png");
+    petTex[MOOD_HAPPY]   = TryTexture("pet_happy.png");
+    petTex[MOOD_SAD]     = TryTexture("pet_sad.png");
+    petTex[MOOD_ANGRY]   = TryTexture("pet_angry.png");
+
+    Model coinModel  = {0};
+    Model stackModel = {0};
+    if (FileExists(Asset("coin.glb")))       coinModel  = LoadModel(Asset("coin.glb"));
+    if (FileExists(Asset("coin_stack.glb"))) stackModel = LoadModel(Asset("coin_stack.glb"));
+
+    Shader lightShader = LoadShaderFromMemory(lightVS, lightFS);
+    if (coinModel.meshCount > 0)  ApplyShader(&coinModel, lightShader);
+    if (stackModel.meshCount > 0) ApplyShader(&stackModel, lightShader);
+
+    Music rainMusic = {0};
+    int rainOk = 0;
+    int muted = 0;
+
+    if (audioOk) {
+        for (int i = 0; i < SFX_COUNT; i++) {
+            if (FileExists(Asset(sfxFiles[i]))) {
+                sfx[i] = LoadSound(Asset(sfxFiles[i]));
+                SetSoundVolume(sfx[i], 0.8f);
+                sfxOk[i] = 1;
+            }
+        }
+        if (FileExists(Asset("rain.wav"))) {
+            rainMusic = LoadMusicStream(Asset("rain.wav"));
+            if (rainMusic.frameCount > 0) {
+                rainMusic.looping = true;
+                SetMusicVolume(rainMusic, 0.25f);
+                PlayMusicStream(rainMusic);
+                rainOk = 1;
+            }
+        }
+    }
+
+    RenderTexture2D target   = LoadRenderTexture(VW, VH);
+    RenderTexture2D showcase = LoadRenderTexture(SHOW_W, SHOW_H);
+    SetTextureFilter(target.texture, TEXTURE_FILTER_BILINEAR);
+
+    Camera3D cam = {0};
+    cam.position   = (Vector3){0.0f, 0.3f, 10.0f};
+    cam.target     = (Vector3){0.0f, 0.0f, 0.0f};
+    cam.up         = (Vector3){0.0f, 1.0f, 0.0f};
+    cam.fovy       = 30.0f;
+    cam.projection = CAMERA_PERSPECTIVE;
+
+    float spin = 0.0f;
+    float barHeights[NUM_CAT] = {0};
+
+    Drop drops[NUM_DROPS];
+    for (int i = 0; i < NUM_DROPS; i++) ResetDrop(&drops[i], 1);
+
+    Vector2 petPos = {VW - 100.0f, VH - 90.0f};
+    float petTilt = 0.0f;
+    int petFollow = 1;
+
+    TextBox descBox = {0};
+    TextBox amtBox = {0};
+
+    int isIncome = 0;
+    int selCat = 0;
+    int scroll = 0;
+    int confirmReset = 0;
+
+    char msg[100] = "";
+    double msgUntil = 0;
+
+    while (!WindowShouldClose())
+    {
+        float dt = GetFrameTime();
+        if (dt > 0.05f) dt = 0.05f;
+
+        /* map the real mouse to the 1280x720 design space */
+        float scale = fminf((float)GetScreenWidth() / VW,
+                            (float)GetScreenHeight() / VH);
+        if (scale <= 0.0f) scale = 1.0f;
+
+        SetMouseOffset(-(int)((GetScreenWidth()  - VW * scale) * 0.5f),
+                       -(int)((GetScreenHeight() - VH * scale) * 0.5f));
+        SetMouseScale(1.0f / scale, 1.0f / scale);
+
+        if (rainOk) UpdateMusicStream(rainMusic);
+
+        if (IsKeyPressed(KEY_F2)) petFollow = !petFollow;
+        if (IsKeyPressed(KEY_F3)) {
+            muted = !muted;
+            SetMasterVolume(muted ? 0.0f : 1.0f);
+        }
+
+        /* CURRENT DATE */
+
+        int today, month, year;
+        GetToday(&today, &month, &year);
+
+        /* CALCULATE TOTALS */
+
+        float income = 0;
+        float expense = 0;
+        float spent[NUM_CAT] = {0};
+
+        for (int i = 0; i < txCount; i++)
+        {
+            if (tx[i].month == month && tx[i].year == year)
+            {
+                if (tx[i].isIncome)
+                {
+                    income += tx[i].amount;
+                }
+                else
+                {
+                    expense += tx[i].amount;
+                    spent[tx[i].category] += tx[i].amount;
+                }
+            }
+        }
+
+        /* ---------- animations ---------- */
+
+        spin += 60.0f * dt;
+
+        for (int i = 0; i < NUM_DROPS; i++) {
+            drops[i].y += drops[i].speed * dt;
+            drops[i].x -= drops[i].speed * 0.15f * dt;
+            if (drops[i].y > VH + 10) ResetDrop(&drops[i], 0);
+        }
+
+        float maxSpent = 1.0f;
+        for (int i = 0; i < NUM_CAT; i++)
+            if (spent[i] > maxSpent) maxSpent = spent[i];
+
+        for (int i = 0; i < NUM_CAT; i++) {
+            float want = 0.1f + spent[i] / maxSpent * 3.5f;
+            barHeights[i] += (want - barHeights[i]) * 6.0f * dt;
+        }
+
+        /* ---------- 3D graph panel (drawn into its own texture) ---------- */
+
+        BeginTextureMode(showcase);
+            ClearBackground((Color){25, 35, 55, 255});
+
+            BeginMode3D(cam);
+                if (coinModel.meshCount > 0)
+                    DrawModelEx(coinModel, (Vector3){-3.0f, 0.9f, 0.0f},
+                                (Vector3){0, 1, 0}, spin,
+                                (Vector3){0.8f, 0.8f, 0.8f}, WHITE);
+
+                if (stackModel.meshCount > 0)
+                    DrawModelEx(stackModel, (Vector3){-3.0f, -2.2f, 0.0f},
+                                (Vector3){0, 1, 0}, -spin * 0.5f,
+                                (Vector3){0.6f, 0.6f, 0.6f}, WHITE);
+
+                for (int i = 0; i < NUM_CAT; i++) {
+                    float h = barHeights[i];
+                    Vector3 p = {-1.0f + i * 0.9f, -2.2f + h / 2, 0.0f};
+                    DrawCube(p, 0.65f, h, 0.65f, catColors[i]);
+                    DrawCubeWires(p, 0.65f, h, 0.65f, Fade(WHITE, 0.5f));
+                }
+            EndMode3D();
+
+            for (int i = 0; i < NUM_CAT; i++) {
+                float bx = -1.0f + i * 0.9f;
+
+                Vector2 low = GetWorldToScreenEx((Vector3){bx, -2.2f, 0.0f},
+                                                 cam, SHOW_W, SHOW_H);
+                DrawText(TextFormat("%c", catNames[i][0]),
+                         (int)low.x - 4, (int)low.y + 3, 12, catColors[i]);
+
+                if (spent[i] > 0) {
+                    Vector2 top = GetWorldToScreenEx(
+                        (Vector3){bx, -2.2f + barHeights[i] + 0.25f, 0.0f},
+                        cam, SHOW_W, SHOW_H);
+                    const char *lab = TextFormat("%.0f", spent[i]);
+                    DrawText(lab, (int)top.x - MeasureText(lab, 11) / 2,
+                             (int)top.y - 6, 11, RAYWHITE);
+                }
+            }
+        EndTextureMode();
+
+        /* ---------- pet movement ---------- */
+
+        Vector2 mouse = GetMousePosition();
+        Vector2 tgt = petFollow ? (Vector2){mouse.x + 58.0f, mouse.y + 48.0f}
+                                : (Vector2){VW - 90.0f, VH - 80.0f};
+
+        if (tgt.x < 60) tgt.x = 60;
+        if (tgt.x > VW - 60) tgt.x = VW - 60;
+        if (tgt.y < 70) tgt.y = 70;
+        if (tgt.y > VH - 55) tgt.y = VH - 55;
+
+        float oldX = petPos.x;
+        float k = 1.0f - expf(-6.0f * dt);
+        petPos.x += (tgt.x - petPos.x) * k;
+        petPos.y += (tgt.y - petPos.y) * k;
+
+        float vx = dt > 0.0f ? (petPos.x - oldX) / dt : 0.0f;
+        float wantTilt = vx * 0.015f;
+        if (wantTilt > 15.0f) wantTilt = 15.0f;
+        if (wantTilt < -15.0f) wantTilt = -15.0f;
+        petTilt += (wantTilt - petTilt) * fminf(1.0f, 10.0f * dt);
+
+        if (petHop > 0.0f) {
+            petHop -= dt * 2.2f;
+            if (petHop < 0.0f) petHop = 0.0f;
+        }
+
+        /* ==================================
+           DRAW EVERYTHING (1280x720 design space)
+        ================================== */
+
+        BeginTextureMode(target);
+
+        if (bgTex.id > 0)
+            DrawTexture(bgTex, 0, 0, WHITE);
+        else
+            DrawRectangleGradientV(0, 0, VW, VH,
+                                   (Color){30, 40, 70, 255},
+                                   (Color){75, 50, 80, 255});
+
+        for (int i = 0; i < NUM_DROPS; i++) {
+            DrawLineEx((Vector2){drops[i].x, drops[i].y},
+                       (Vector2){drops[i].x - drops[i].len * 0.15f,
+                                 drops[i].y + drops[i].len},
+                       1.6f, Fade((Color){200, 220, 255, 255}, 0.40f));
+        }
+
+        /* ==================================
+           LEFT PANEL
+        ================================== */
+
+        DrawRectangleRounded((Rectangle){20, 12, 300, 696}, 0.05f, 8, PANEL);
+
+        DrawText("Personal Finance", 40, 30, 23, DARKBLUE);
+        DrawText("MANAGER", 40, 56, 15, GRAY);
+
+        if (coinIcon.id > 0)
+            DrawTextureEx(coinIcon, (Vector2){262, 14}, 0.0f,
+                          50.0f / (float)coinIcon.width, WHITE);
+
+        /* DEPOSIT / EXPENSE BUTTONS */
+
+        if (Button((Rectangle){40, 90, 125, 36}, "Deposit",
+                   isIncome ? DARKGREEN : GRAY))
+        {
+            isIncome = 1;
+            descBox.active = 0;
+            PlaySfx(SFX_CLICK);
+        }
+
+        if (Button((Rectangle){175, 90, 125, 36}, "Expense",
+                   !isIncome ? MAROON : GRAY))
+        {
+            isIncome = 0;
+            PlaySfx(SFX_CLICK);
+        }
+
+        /* ENTRY FORM */
+
+        if (isIncome)
+        {
+            DrawText("DEPOSIT", 40, 150, 20, DARKGREEN);
+
+            DrawTextBox(&amtBox, (Rectangle){40, 230, 260, 42}, 1,
+                        "Deposit Amount (Rs)");
+
+            DrawText("Enter only the amount you deposit.", 40, 295, 14, GRAY);
+            DrawText("Example: salary, pocket money", 40, 320, 14, GRAY);
+        }
+        else
+        {
+            DrawTextBox(&descBox, (Rectangle){40, 160, 260, 42}, 0, "Description");
+
+            DrawTextBox(&amtBox, (Rectangle){40, 240, 260, 42}, 1, "Amount (Rs)");
+
+            DrawText("Select Category", 40, 300, 16, DARKGRAY);
+
+            for (int i = 0; i < NUM_CAT; i++)
+            {
+                Rectangle r = {
+                    (float)(40 + (i % 2) * 135),
+                    (float)(325 + (i / 2) * 42),
+                    125, 35
+                };
+
+                if (Button(r, catNames[i],
+                           selCat == i ? catColors[i] : Fade(catColors[i], 0.4f)))
+                {
+                    selCat = i;
+                    PlaySfx(SFX_CLICK);
+                }
+            }
+        }
+
+        /* ADD TRANSACTION */
+
+        if (Button((Rectangle){40, 475, 260, 45}, "ADD TRANSACTION", DARKBLUE))
+        {
+            float amt = (float)atof(amtBox.text);
+
+            if (amt <= 0)
+            {
+                snprintf(msg, sizeof msg, "Enter a valid amount!");
+                PlaySfx(SFX_WARNING);
+            }
+            else if (!isIncome && descBox.len == 0)
+            {
+                snprintf(msg, sizeof msg, "Enter expense description!");
+                PlaySfx(SFX_WARNING);
+            }
+            else if (txCount >= MAX_TX)
+            {
+                snprintf(msg, sizeof msg, "Transaction list is full!");
+                PlaySfx(SFX_WARNING);
+            }
+            else
+            {
+                Transaction *t = &tx[txCount];
+                memset(t, 0, sizeof *t);
+
+                if (isIncome)
+                {
+                    strcpy(t->desc, "Deposit");
+                    t->category = 0;
+                    t->isIncome = 1;
+                }
+                else
+                {
+                    strncpy(t->desc, descBox.text, sizeof(t->desc) - 1);
+                    t->desc[sizeof(t->desc) - 1] = '\0';
+
+                    t->category = selCat;
+                    t->isIncome = 0;
+                }
+
+                t->amount = amt;
+                t->day = today;
+                t->month = month;
+                t->year = year;
+
+                txCount++;
+
+                float nextExpense = isIncome ? expense : (expense + amt);
+                float nextBalance = income - nextExpense;
+
+                int catExceeded = (!isIncome && spent[selCat] + amt > budget[selCat]);
+                int over60kOn1Lakh = (!isIncome && income >= 100000.0f &&
+                                      expense <= 60000.0f && nextExpense > 60000.0f);
+                int over50kOn1Lakh = (!isIncome && income >= 100000.0f &&
+                                      expense <= 50000.0f && nextExpense > 50000.0f);
+                int belowMinSavings = (!isIncome && nextBalance < minSavings);
+
+                if (belowMinSavings)
+                {
+                    snprintf(msg, sizeof msg,
+                             "Warning: Below min savings (Rs %.0f)!", minSavings);
+                    PlaySfx(SFX_WARNING);
+                    SetMood(MOOD_ANGRY, "Min savings hit!", 4.0);
+                }
+                else if (over60kOn1Lakh)
+                {
+                    snprintf(msg, sizeof msg,
+                             "Warning: Spending crossed Rs 60k on Rs 1L deposit!");
+                    PlaySfx(SFX_WARNING);
+                    SetMood(MOOD_ANGRY, "Over 60k limit!", 4.0);
+                }
+                else if (over50kOn1Lakh)
+                {
+                    snprintf(msg, sizeof msg,
+                             "Warning: Spending crossed Rs 50k on Rs 1L deposit!");
+                    PlaySfx(SFX_WARNING);
+                    SetMood(MOOD_ANGRY, "Over 50k limit!", 4.0);
+                }
+                else if (catExceeded)
+                {
+                    snprintf(msg, sizeof msg, "Warning: %s budget exceeded!",
+                             catNames[selCat]);
+                    PlaySfx(SFX_WARNING);
+                    SetMood(MOOD_ANGRY, "Over budget!", 4.0);
+                }
+                else if (isIncome)
+                {
+                    snprintf(msg, sizeof msg, "Deposit added!");
+                    PlaySfx(SFX_DEPOSIT);
+                    SetMood(MOOD_HAPPY, "Yay! Money in!", 4.0);
+                }
+                else
+                {
+                    snprintf(msg, sizeof msg, "Expense added successfully!");
+                    PlaySfx(SFX_EXPENSE);
+                    SetMood(MOOD_SAD, "Money gone...", 4.0);
+                }
+
+                descBox.text[0] = '\0';
+                amtBox.text[0] = '\0';
+                descBox.len = 0;
+                amtBox.len = 0;
+                descBox.active = 0;
+                amtBox.active = 0;
+
+                scroll = 0;
+
+                SaveData();
+            }
+
+            msgUntil = GetTime() + 3.0;
+        }
+
+        /* NOTIFICATION MESSAGE */
+
+        if (GetTime() < msgUntil)
+            DrawText(msg, 40, 535, 14, MAROON);
+
+        /* RESET BUTTON */
+
+        Rectangle resetBtn = {40, 590, 260, 38};
+
+        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON) &&
+            !CheckCollisionPointRec(GetMousePosition(), resetBtn))
+        {
+            confirmReset = 0;
+        }
+
+        if (Button(resetBtn,
+                   confirmReset ? "Click again to CONFIRM" : "Reset All Data",
+                   confirmReset ? RED : GRAY))
+        {
+            if (confirmReset)
+            {
+                txCount = 0;
+                scroll = 0;
+
+                memcpy(budget, defaultBudget, sizeof budget);
+                minSavings = defaultMinSavings;
+
+                SaveData();
+
+                snprintf(msg, sizeof msg, "All data cleared!");
+                msgUntil = GetTime() + 3;
+
+                PlaySfx(SFX_DELETE);
+                SetMood(MOOD_SAD, "Fresh start...", 3.5);
+
+                confirmReset = 0;
+            }
+            else
+            {
+                confirmReset = 1;
+            }
+        }
+
+        DrawText(TextFormat("Min savings floor: Rs %.0f", minSavings),
+                 40, 632, 12, DARKGRAY);
+        DrawText("Data is saved automatically.", 40, 650, 13, GRAY);
+        DrawText("F2: pet follow on/off    F3: sound on/off", 40, 670, 12, GRAY);
+
+        /* ==================================
+           SUMMARY CARDS
+        ================================== */
+
+        DrawCard((Rectangle){340, 12, 290, 70}, "Deposit", income, DARKGREEN);
+
+        DrawCard((Rectangle){655, 12, 290, 70}, "Expense", expense, MAROON);
+
+        DrawCard((Rectangle){970, 12, 290, 70}, "Current Balance",
+                 income - expense,
+                 income - expense >= 0 ? DARKBLUE : RED);
+
+        /* ==================================
+           MONTHLY SPENDING VS BUDGET CHART
+        ================================== */
+
+        Rectangle chart = {340, 92, 560, 220};
+
+        DrawRectangleRounded(chart, 0.05f, 8, PANEL);
+
+        DrawText("Monthly Spending vs Budget",
+                 (int)chart.x + 20, (int)chart.y + 10, 20, DARKBLUE);
+
+        DrawText("Black line = Budget",
+                 (int)chart.x + 330, (int)chart.y + 14, 13, GRAY);
+
+        DrawText(TextFormat("%02d / %d", month, year),
+                 (int)chart.x + 480, (int)chart.y + 12, 15, GRAY);
+
+        float maxVal = 1;
+
+        for (int i = 0; i < NUM_CAT; i++)
+        {
+            if (spent[i] > maxVal) maxVal = spent[i];
+            if (budget[i] > maxVal) maxVal = budget[i];
+        }
+
+        float baseY = chart.y + chart.height - 42;
+        float maxH = 100;
+        float slotW = 88;
+
+        for (int i = 0; i < NUM_CAT; i++)
+        {
+            float x = chart.x + 22 + i * slotW;
+
+            Rectangle slot = {x, chart.y + 40, slotW - 8, chart.height - 40};
+
+            if (CheckCollisionPointRec(GetMousePosition(), slot))
+            {
+                DrawRectangleRec(slot, Fade(LIGHTGRAY, 0.3f));
+
+                if (IsKeyPressed(KEY_UP))
+                {
+                    budget[i] += 500;
+                    SaveData();
+                }
+
+                if (IsKeyPressed(KEY_DOWN) && budget[i] >= 500)
+                {
+                    budget[i] -= 500;
+                    SaveData();
+                }
+            }
+
+            float h = spent[i] / maxVal * maxH;
+            float bh = budget[i] / maxVal * maxH;
+
+            Color c = spent[i] > budget[i] ? RED : catColors[i];
+
+            DrawRectangle((int)x + 14, (int)(baseY - h), 40, (int)h, c);
+
+            DrawLine((int)x + 4, (int)(baseY - bh),
+                     (int)x + 64, (int)(baseY - bh), BLACK);
+
+            DrawText(catNames[i], (int)x + 2, (int)baseY + 5, 13, DARKGRAY);
+
+            DrawText(TextFormat("%.0f", spent[i]),
+                     (int)x + 14, (int)(baseY - h) - 17, 13, BLACK);
+        }
+
+        DrawText("Hover a bar + UP/DOWN: change budget by Rs 500",
+                 (int)chart.x + 20, (int)chart.y + 203, 12, GRAY);
+
+        /* ==================================
+           3D GRAPH PANEL (Blender coin + live bars)
+        ================================== */
+
+        DrawTextureRec(showcase.texture,
+                       (Rectangle){0, 0, (float)SHOW_W, -(float)SHOW_H},
+                       (Vector2){915, 92}, WHITE);
+        DrawRectangleLinesEx((Rectangle){915, 92, SHOW_W, SHOW_H}, 2,
+                             (Color){0, 200, 140, 255});
+        DrawText("THIS MONTH'S SPENDING", 927, 100, 13, RAYWHITE);
+
+        /* ==================================
+           TRANSACTION HISTORY
+        ================================== */
+
+        Rectangle list = {340, 325, 590, 383};
+
+        DrawRectangleRounded(list, 0.04f, 8, PANEL);
+
+        DrawText("Transaction History",
+                 (int)list.x + 20, (int)list.y + 10, 20, DARKBLUE);
+
+        DrawText("Scroll to see older transactions",
+                 (int)list.x + 330, (int)list.y + 14, 12, GRAY);
+
+        DrawText("Description", (int)list.x + 42, (int)list.y + 33, 12, GRAY);
+        DrawText("Category",    (int)list.x + 235, (int)list.y + 33, 12, GRAY);
+        DrawText("Amount",      (int)list.x + 320, (int)list.y + 33, 12, GRAY);
+        DrawText("Date",        (int)list.x + 440, (int)list.y + 33, 12, GRAY);
+
+        if (CheckCollisionPointRec(GetMousePosition(), list))
+        {
+            scroll -= (int)GetMouseWheelMove();
+
+            int maxScroll = txCount > VISIBLE ? txCount - VISIBLE : 0;
+
+            if (scroll < 0) scroll = 0;
+            if (scroll > maxScroll) scroll = maxScroll;
+        }
+
+        int deleteIdx = -1;
+
+        for (int row = 0; row < VISIBLE; row++)
+        {
+            int kx = scroll + row;
+
+            if (kx >= txCount) break;
+
+            /* Newest transaction first */
+            int idx = txCount - 1 - kx;
+
+            Transaction *t = &tx[idx];
+
+            float y = list.y + 48 + row * 33;
+
+            if (row % 2 == 0)
+            {
+                DrawRectangle((int)list.x + 10, (int)y, 570, 30,
+                              (Color){245, 247, 250, 255});
+            }
+
+            DrawCircle((int)list.x + 25, (int)y + 15, 7,
+                       t->isIncome ? DARKGREEN : catColors[t->category]);
+
+            const char *dsc = t->desc;
+            if (t->isIncome && strcmp(dsc, "Monthly Income") == 0) dsc = "Deposit";
+
+            DrawTextFit(dsc, (int)list.x + 42, (int)y + 7, 15, 185, BLACK);
+
+            DrawText(t->isIncome ? "Deposit" : catNames[t->category],
+                     (int)list.x + 235, (int)y + 8, 14, GRAY);
+
+            DrawText(TextFormat("%s Rs %.2f", t->isIncome ? "+" : "-", t->amount),
+                     (int)list.x + 320, (int)y + 7, 14,
+                     t->isIncome ? DARKGREEN : MAROON);
+
+            DrawText(TextFormat("%02d/%02d/%04d", t->day, t->month, t->year),
+                     (int)list.x + 440, (int)y + 8, 14, DARKGRAY);
+
+            if (Button((Rectangle){list.x + 535, y + 3, 38, 24}, "X", GRAY))
+            {
+                deleteIdx = idx;
