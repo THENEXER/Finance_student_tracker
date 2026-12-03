@@ -20,8 +20,6 @@
 #define VISIBLE 10
 #define FILE_MAGIC 20261111
 #define NUM_DROPS 150
-#define SHOW_W 345              /* 3D graph panel size */
-#define SHOW_H 220
 #define PET_SIZE 104.0f
 
 typedef struct {
@@ -385,51 +383,6 @@ static void DrawSpeech(Vector2 pos, const char *text)
     DrawText(text, (int)x + 11, (int)y + 7, 15, (Color){40, 40, 60, 255});
 }
 
-/* ---------- 3D LIGHTING SHADER (falls back to default if it fails) ---------- */
-
-static const char *lightVS =
-    "#version 330\n"
-    "in vec3 vertexPosition;\n"
-    "in vec3 vertexNormal;\n"
-    "in vec2 vertexTexCoord;\n"
-    "in vec4 vertexColor;\n"
-    "uniform mat4 mvp;\n"
-    "uniform mat4 matModel;\n"
-    "out vec3 fragNormal;\n"
-    "out vec4 fragColor;\n"
-    "out vec2 fragTexCoord;\n"
-    "void main() {\n"
-    "    fragNormal = normalize(mat3(matModel) * vertexNormal);\n"
-    "    fragColor = vertexColor;\n"
-    "    fragTexCoord = vertexTexCoord;\n"
-    "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
-    "}\n";
-
-static const char *lightFS =
-    "#version 330\n"
-    "in vec3 fragNormal;\n"
-    "in vec4 fragColor;\n"
-    "in vec2 fragTexCoord;\n"
-    "uniform sampler2D texture0;\n"
-    "uniform vec4 colDiffuse;\n"
-    "out vec4 finalColor;\n"
-    "void main() {\n"
-    "    vec4 base = texture(texture0, fragTexCoord) * colDiffuse * fragColor;\n"
-    "    vec3 n = normalize(fragNormal);\n"
-    "    vec3 l1 = normalize(vec3(0.5, 0.8, 1.0));\n"
-    "    vec3 l2 = normalize(vec3(-0.8, 0.2, 0.6));\n"
-    "    float d = max(dot(n, l1), 0.0) * 0.8 + max(dot(n, l2), 0.0) * 0.35;\n"
-    "    vec3 h = normalize(l1 + vec3(0.0, 0.0, 1.0));\n"
-    "    float s = pow(max(dot(n, h), 0.0), 32.0) * 0.6;\n"
-    "    finalColor = vec4(base.rgb * (0.35 + d) + vec3(s), base.a);\n"
-    "}\n";
-
-static void ApplyShader(Model *m, Shader sh)
-{
-    for (int i = 0; i < m->materialCount; i++)
-        m->materials[i].shader = sh;
-}
-
 /* ---------- MAIN PROGRAM ---------- */
 
 int main(void)
@@ -470,18 +423,6 @@ int main(void)
     petTex[MOOD_HAPPY]   = TryTexture("pet_happy.png");
     petTex[MOOD_SAD]     = TryTexture("pet_sad.png");
     petTex[MOOD_ANGRY]   = TryTexture("pet_angry.png");
-
-    Model coinModel  = {0};
-    Model stackModel = {0};
-    if (FileExists(Asset("coin.glb")))       coinModel  = LoadModel(Asset("coin.glb"));
-    if (FileExists(Asset("coin_stack.glb"))) stackModel = LoadModel(Asset("coin_stack.glb"));
-
-    Shader lightShader = LoadShaderFromMemory(lightVS, lightFS);
-    if (coinModel.meshCount > 0)  ApplyShader(&coinModel, lightShader);
-    if (stackModel.meshCount > 0) ApplyShader(&stackModel, lightShader);
-
-    Music rainMusic = {0};
-    int rainOk = 0;
     int muted = 0;
 
     if (audioOk) {
@@ -504,18 +445,7 @@ int main(void)
     }
 
     RenderTexture2D target   = LoadRenderTexture(VW, VH);
-    RenderTexture2D showcase = LoadRenderTexture(SHOW_W, SHOW_H);
     SetTextureFilter(target.texture, TEXTURE_FILTER_BILINEAR);
-
-    Camera3D cam = {0};
-    cam.position   = (Vector3){0.0f, 0.3f, 10.0f};
-    cam.target     = (Vector3){0.0f, 0.0f, 0.0f};
-    cam.up         = (Vector3){0.0f, 1.0f, 0.0f};
-    cam.fovy       = 30.0f;
-    cam.projection = CAMERA_PERSPECTIVE;
-
-    float spin = 0.0f;
-    float barHeights[NUM_CAT] = {0};
 
     Drop drops[NUM_DROPS];
     for (int i = 0; i < NUM_DROPS; i++) ResetDrop(&drops[i], 1);
@@ -586,66 +516,11 @@ int main(void)
 
         /* ---------- animations ---------- */
 
-        spin += 60.0f * dt;
-
         for (int i = 0; i < NUM_DROPS; i++) {
             drops[i].y += drops[i].speed * dt;
             drops[i].x -= drops[i].speed * 0.15f * dt;
             if (drops[i].y > VH + 10) ResetDrop(&drops[i], 0);
         }
-
-        float maxSpent = 1.0f;
-        for (int i = 0; i < NUM_CAT; i++)
-            if (spent[i] > maxSpent) maxSpent = spent[i];
-
-        for (int i = 0; i < NUM_CAT; i++) {
-            float want = 0.1f + spent[i] / maxSpent * 3.5f;
-            barHeights[i] += (want - barHeights[i]) * 6.0f * dt;
-        }
-
-        /* ---------- 3D graph panel (drawn into its own texture) ---------- */
-
-        BeginTextureMode(showcase);
-            ClearBackground((Color){25, 35, 55, 255});
-
-            BeginMode3D(cam);
-                if (coinModel.meshCount > 0)
-                    DrawModelEx(coinModel, (Vector3){-3.0f, 0.9f, 0.0f},
-                                (Vector3){0, 1, 0}, spin,
-                                (Vector3){0.8f, 0.8f, 0.8f}, WHITE);
-
-                if (stackModel.meshCount > 0)
-                    DrawModelEx(stackModel, (Vector3){-3.0f, -2.2f, 0.0f},
-                                (Vector3){0, 1, 0}, -spin * 0.5f,
-                                (Vector3){0.6f, 0.6f, 0.6f}, WHITE);
-
-                for (int i = 0; i < NUM_CAT; i++) {
-                    float h = barHeights[i];
-                    Vector3 p = {-1.0f + i * 0.9f, -2.2f + h / 2, 0.0f};
-                    DrawCube(p, 0.65f, h, 0.65f, catColors[i]);
-                    DrawCubeWires(p, 0.65f, h, 0.65f, Fade(WHITE, 0.5f));
-                }
-            EndMode3D();
-
-            for (int i = 0; i < NUM_CAT; i++) {
-                float bx = -1.0f + i * 0.9f;
-
-                Vector2 low = GetWorldToScreenEx((Vector3){bx, -2.2f, 0.0f},
-                                                 cam, SHOW_W, SHOW_H);
-                DrawText(TextFormat("%c", catNames[i][0]),
-                         (int)low.x - 4, (int)low.y + 3, 12, catColors[i]);
-
-                if (spent[i] > 0) {
-                    Vector2 top = GetWorldToScreenEx(
-                        (Vector3){bx, -2.2f + barHeights[i] + 0.25f, 0.0f},
-                        cam, SHOW_W, SHOW_H);
-                    const char *lab = TextFormat("%.0f", spent[i]);
-                    DrawText(lab, (int)top.x - MeasureText(lab, 11) / 2,
-                             (int)top.y - 6, 11, RAYWHITE);
-                }
-            }
-        EndTextureMode();
-
         /* ---------- pet movement ---------- */
 
         Vector2 mouse = GetMousePosition();
@@ -933,88 +808,6 @@ int main(void)
         DrawCard((Rectangle){970, 12, 290, 70}, "Current Balance",
                  income - expense,
                  income - expense >= 0 ? DARKBLUE : RED);
-
-        /* ==================================
-           MONTHLY SPENDING VS BUDGET CHART
-        ================================== */
-
-        Rectangle chart = {340, 92, 560, 220};
-
-        DrawRectangleRounded(chart, 0.05f, 8, PANEL);
-
-        DrawText("Monthly Spending vs Budget",
-                 (int)chart.x + 20, (int)chart.y + 10, 20, DARKBLUE);
-
-        DrawText("Black line = Budget",
-                 (int)chart.x + 330, (int)chart.y + 14, 13, GRAY);
-
-        DrawText(TextFormat("%02d / %d", month, year),
-                 (int)chart.x + 480, (int)chart.y + 12, 15, GRAY);
-
-        float maxVal = 1;
-
-        for (int i = 0; i < NUM_CAT; i++)
-        {
-            if (spent[i] > maxVal) maxVal = spent[i];
-            if (budget[i] > maxVal) maxVal = budget[i];
-        }
-
-        float baseY = chart.y + chart.height - 42;
-        float maxH = 100;
-        float slotW = 88;
-
-        for (int i = 0; i < NUM_CAT; i++)
-        {
-            float x = chart.x + 22 + i * slotW;
-
-            Rectangle slot = {x, chart.y + 40, slotW - 8, chart.height - 40};
-
-            if (CheckCollisionPointRec(GetMousePosition(), slot))
-            {
-                DrawRectangleRec(slot, Fade(LIGHTGRAY, 0.3f));
-
-                if (IsKeyPressed(KEY_UP))
-                {
-                    budget[i] += 500;
-                    SaveData();
-                }
-
-                if (IsKeyPressed(KEY_DOWN) && budget[i] >= 500)
-                {
-                    budget[i] -= 500;
-                    SaveData();
-                }
-            }
-
-            float h = spent[i] / maxVal * maxH;
-            float bh = budget[i] / maxVal * maxH;
-
-            Color c = spent[i] > budget[i] ? RED : catColors[i];
-
-            DrawRectangle((int)x + 14, (int)(baseY - h), 40, (int)h, c);
-
-            DrawLine((int)x + 4, (int)(baseY - bh),
-                     (int)x + 64, (int)(baseY - bh), BLACK);
-
-            DrawText(catNames[i], (int)x + 2, (int)baseY + 5, 13, DARKGRAY);
-
-            DrawText(TextFormat("%.0f", spent[i]),
-                     (int)x + 14, (int)(baseY - h) - 17, 13, BLACK);
-        }
-
-        DrawText("Hover a bar + UP/DOWN: change budget by Rs 500",
-                 (int)chart.x + 20, (int)chart.y + 203, 12, GRAY);
-
-        /* ==================================
-           3D GRAPH PANEL (Blender coin + live bars)
-        ================================== */
-
-        DrawTextureRec(showcase.texture,
-                       (Rectangle){0, 0, (float)SHOW_W, -(float)SHOW_H},
-                       (Vector2){915, 92}, WHITE);
-        DrawRectangleLinesEx((Rectangle){915, 92, SHOW_W, SHOW_H}, 2,
-                             (Color){0, 200, 140, 255});
-        DrawText("THIS MONTH'S SPENDING", 927, 100, 13, RAYWHITE);
 
         /* ==================================
            TRANSACTION HISTORY
